@@ -5,6 +5,7 @@ export interface Expense {
   title: string;
   amount: number;
   category: string;
+  categoryId: string;
   date: string; // YYYY-MM-DD
   paymentMethod: PaymentMethod;
   notes?: string;
@@ -23,7 +24,7 @@ export interface CategoryInfo {
 export interface BudgetConfig {
   month: string; // YYYY-MM
   totalBudget: number;
-  categoryBudgets: Record<string, number>;
+  categoryBudgets: Record<string, number>; // categoryId -> budget
 }
 
 export interface CurrencyConfig {

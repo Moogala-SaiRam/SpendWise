@@ -1,26 +1,20 @@
 import React, { useState, useEffect } from 'react';
-import { X, Calendar, Tag, CreditCard, AlignLeft, Check, Sparkles, Trash2 } from 'lucide-react';
-import { Expense, PaymentMethod } from '../types/expense';
-import { CATEGORIES, PAYMENT_METHODS } from '../constants/categories';
-import { CategoryIcon, PaymentMethodIcon } from './CategoryIcon';
+import { X, Calendar, Tag, CreditCard, AlignLeft, Check, Sparkles, Trash2, Plus } from 'lucide-react';
+import { Expense, PaymentMethod, CategoryInfo } from '../types/expense';
+import { PAYMENT_METHODS } from '../constants/categories';
+import { CategoryIcon } from './CategoryIcon';
 import { getTodayDateString } from '../services/storage';
 
 interface ExpenseModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onSave: (expense: Omit<Expense, 'id' | 'createdAt'>, existingId?: string) => void;
+  onSave: (expense: Omit<Expense, 'id' | 'createdAt'> & { categoryId: string }, existingId?: string) => void;
   onDelete?: (id: string) => void;
   initialExpense?: Expense | null;
   currencySymbol: string;
+  categories: CategoryInfo[];
+  onCreateCategory: (name: string) => void;
 }
-
-const QUICK_SUGGESTIONS = [
-  { title: 'Coffee & Snacks', category: 'food', amount: 120 },
-  { title: 'Lunch / Dinner', category: 'food', amount: 350 },
-  { title: 'Groceries & Milk', category: 'groceries', amount: 450 },
-  { title: 'Cab / Metro / Fuel', category: 'transport', amount: 150 },
-  { title: 'Pharmacy & Meds', category: 'health', amount: 200 },
-];
 
 export const ExpenseModal: React.FC<ExpenseModalProps> = ({
   isOpen,
@@ -29,33 +23,39 @@ export const ExpenseModal: React.FC<ExpenseModalProps> = ({
   onDelete,
   initialExpense,
   currencySymbol,
+  categories,
+  onCreateCategory,
 }) => {
   const [title, setTitle] = useState('');
   const [amount, setAmount] = useState('');
-  const [category, setCategory] = useState('food');
+  const [categoryId, setCategoryId] = useState('');
   const [date, setDate] = useState(getTodayDateString());
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('upi');
   const [notes, setNotes] = useState('');
   const [error, setError] = useState('');
+  const [newCatName, setNewCatName] = useState('');
+  const [showNewCatInput, setShowNewCatInput] = useState(false);
 
   useEffect(() => {
     if (initialExpense) {
       setTitle(initialExpense.title);
       setAmount(initialExpense.amount.toString());
-      setCategory(initialExpense.category);
+      setCategoryId(initialExpense.categoryId || categories[0]?.id || '');
       setDate(initialExpense.date);
       setPaymentMethod(initialExpense.paymentMethod);
       setNotes(initialExpense.notes || '');
     } else {
       setTitle('');
       setAmount('');
-      setCategory('food');
+      setCategoryId(categories[0]?.id || '');
       setDate(getTodayDateString());
       setPaymentMethod('upi');
       setNotes('');
     }
     setError('');
-  }, [initialExpense, isOpen]);
+    setShowNewCatInput(false);
+    setNewCatName('');
+  }, [initialExpense, isOpen, categories]);
 
   if (!isOpen) return null;
 
@@ -63,19 +63,32 @@ export const ExpenseModal: React.FC<ExpenseModalProps> = ({
     e.preventDefault();
     const numAmount = parseFloat(amount);
     if (isNaN(numAmount) || numAmount <= 0) {
-      setError('Please enter a valid amount greater than 0');
+      setError('Please enter a valid amount greater than 0.');
       return;
     }
     if (!title.trim()) {
-      setError('Please provide a description or title');
+      setError('Please provide a description or title.');
       return;
     }
+    if (!categoryId) {
+      setError('Please select a category.');
+      return;
+    }
+
+    const today = getTodayDateString();
+    if (date > today) {
+      setError('Future dates are not allowed.');
+      return;
+    }
+
+    const selectedCategoryObj = categories.find((c) => c.id === categoryId);
 
     onSave(
       {
         title: title.trim(),
         amount: numAmount,
-        category,
+        category: selectedCategoryObj ? selectedCategoryObj.name : 'General',
+        categoryId,
         date,
         paymentMethod,
         notes: notes.trim() || undefined,
@@ -88,6 +101,14 @@ export const ExpenseModal: React.FC<ExpenseModalProps> = ({
   const handleQuickAdd = (presetAmount: number) => {
     const current = parseFloat(amount) || 0;
     setAmount((current + presetAmount).toString());
+  };
+
+  const handleAddNewCategory = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newCatName.trim()) return;
+    onCreateCategory(newCatName.trim());
+    setNewCatName('');
+    setShowNewCatInput(false);
   };
 
   return (
@@ -104,7 +125,7 @@ export const ExpenseModal: React.FC<ExpenseModalProps> = ({
                 {initialExpense ? 'Edit Expense' : 'Log New Expense'}
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Instantly saved to your device database
+                Securely synced with Supabase
               </p>
             </div>
           </div>
@@ -127,7 +148,7 @@ export const ExpenseModal: React.FC<ExpenseModalProps> = ({
           {/* Amount Input */}
           <div className="space-y-1.5">
             <label className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              Amount Spent
+              Amount Spent ({currencySymbol})
             </label>
             <div className="relative flex items-center">
               <span className="absolute left-4 text-2xl font-bold text-emerald-600 dark:text-emerald-400">
@@ -165,40 +186,19 @@ export const ExpenseModal: React.FC<ExpenseModalProps> = ({
           {/* Title / Description */}
           <div className="space-y-1.5">
             <label className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              What was it for?
+              Title / Description
             </label>
-            <div className="relative">
-              <input
-                type="text"
-                placeholder="e.g. Lunch with team, Uber ride, Grocery store"
-                value={title}
-                onChange={(e) => {
-                  setTitle(e.target.value);
-                  setError('');
-                }}
-                className="w-full px-4 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 focus:border-emerald-500 dark:focus:border-emerald-500 focus:outline-none text-sm text-slate-900 dark:text-white transition"
-              />
-            </div>
-
-            {/* Smart Suggestions Chips */}
-            {!initialExpense && (
-              <div className="flex gap-1.5 pt-1 overflow-x-auto pb-1 no-scrollbar text-xs">
-                {QUICK_SUGGESTIONS.map((item, idx) => (
-                  <button
-                    key={idx}
-                    type="button"
-                    onClick={() => {
-                      setTitle(item.title);
-                      setCategory(item.category);
-                      if (!amount) setAmount(item.amount.toString());
-                    }}
-                    className="flex-shrink-0 px-2.5 py-1 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700 transition"
-                  >
-                    {item.title}
-                  </button>
-                ))}
-              </div>
-            )}
+            <input
+              type="text"
+              required
+              placeholder="e.g. Lunch, Grocery, Fuel"
+              value={title}
+              onChange={(e) => {
+                setTitle(e.target.value);
+                setError('');
+              }}
+              className="w-full px-4 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 focus:border-emerald-500 focus:outline-none text-sm text-slate-900 dark:text-white transition"
+            />
           </div>
 
           {/* Category Picker */}
@@ -208,15 +208,43 @@ export const ExpenseModal: React.FC<ExpenseModalProps> = ({
                 <Tag className="w-3.5 h-3.5" />
                 Category
               </label>
+              <button
+                type="button"
+                onClick={() => setShowNewCatInput(!showNewCatInput)}
+                className="text-xs font-bold text-emerald-600 dark:text-emerald-400 hover:underline flex items-center gap-1"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>New Category</span>
+              </button>
             </div>
+
+            {showNewCatInput && (
+              <div className="flex gap-2 p-2 bg-slate-100 dark:bg-slate-800/80 rounded-xl">
+                <input
+                  type="text"
+                  placeholder="Category Name"
+                  value={newCatName}
+                  onChange={(e) => setNewCatName(e.target.value)}
+                  className="flex-1 px-3 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:border-emerald-500"
+                />
+                <button
+                  type="button"
+                  onClick={handleAddNewCategory}
+                  className="px-3 py-1.5 bg-emerald-600 text-white rounded-lg text-xs font-bold hover:bg-emerald-500 transition"
+                >
+                  Add
+                </button>
+              </div>
+            )}
+
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 max-h-40 overflow-y-auto p-1 border border-slate-100 dark:border-slate-800 rounded-xl">
-              {CATEGORIES.map((cat) => {
-                const isSelected = category === cat.id;
+              {categories.map((cat) => {
+                const isSelected = categoryId === cat.id;
                 return (
                   <button
                     key={cat.id}
                     type="button"
-                    onClick={() => setCategory(cat.id)}
+                    onClick={() => setCategoryId(cat.id)}
                     className={`flex items-center gap-2 px-3 py-2 rounded-xl text-xs font-medium transition text-left ${
                       isSelected
                         ? 'bg-emerald-600 text-white shadow-sm'
@@ -239,21 +267,21 @@ export const ExpenseModal: React.FC<ExpenseModalProps> = ({
 
           {/* Date & Payment Method Row */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            {/* Date */}
             <div className="space-y-1.5">
               <label className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
                 <Calendar className="w-3.5 h-3.5" />
-                Date
+                Date (Today or Earlier)
               </label>
               <input
                 type="date"
+                required
+                max={getTodayDateString()}
                 value={date}
                 onChange={(e) => setDate(e.target.value)}
                 className="w-full px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-white focus:outline-none focus:border-emerald-500"
               />
             </div>
 
-            {/* Payment Method */}
             <div className="space-y-1.5">
               <label className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
                 <CreditCard className="w-3.5 h-3.5" />
@@ -281,7 +309,7 @@ export const ExpenseModal: React.FC<ExpenseModalProps> = ({
             </label>
             <input
               type="text"
-              placeholder="e.g. Split with Alex, tax deductible, receipt #42"
+              placeholder="e.g. Split with friend, receipt #99"
               value={notes}
               onChange={(e) => setNotes(e.target.value)}
               className="w-full px-4 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-emerald-500"

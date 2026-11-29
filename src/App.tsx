@@ -3,18 +3,28 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import {
-  loadExpenses,
-  saveExpenses,
-  loadSettings,
-  saveSettings,
-  loadBudgets,
-  saveBudgets,
   getCurrentMonthString,
   getTodayDateString,
+  downloadJSONBackup,
+  generateGoogleSheetsClipboardText,
+  downloadCSVFile,
 } from './services/storage';
-import { Expense, BudgetConfig, UserSettings } from './types/expense';
+import {
+  dbFetchCategories,
+  dbCreateCategory,
+  dbRenameCategory,
+  dbDeleteCategory,
+  dbFetchExpenses,
+  dbSaveExpense,
+  dbDeleteExpense,
+  dbFetchMonthlySettings,
+  dbSaveMonthlySettings,
+  dbFetchCategoryBudgets,
+  dbSaveCategoryBudgets,
+} from './services/supabaseData';
+import { Expense, BudgetConfig, UserSettings, CategoryInfo } from './types/expense';
 import { ExpenseList } from './components/ExpenseList';
 import { AnalyticsView } from './components/AnalyticsView';
 import { BudgetPlanner } from './components/BudgetPlanner';
@@ -22,6 +32,12 @@ import { SheetsAndBackupView } from './components/SheetsAndBackupView';
 import { ExpenseModal } from './components/ExpenseModal';
 import { Sidebar } from './components/Sidebar';
 import { OfflineIndicator } from './components/OfflineIndicator';
+import { AuthScreen } from './components/AuthScreen';
+import { ResetPasswordScreen } from './components/ResetPasswordScreen';
+import { ChangePasswordModal } from './components/ChangePasswordModal';
+import { SetupNeededScreen } from './components/SetupNeededScreen';
+import { useAuth } from './hooks/useAuth';
+import { missingEnvVars } from './lib/supabase';
 import {
   TrendingDown,
   Calendar,
@@ -33,12 +49,37 @@ import {
   ChevronLeft,
   ChevronRight,
   Menu,
+  AlertTriangle,
 } from 'lucide-react';
 
 export default function App() {
+  if (missingEnvVars.length > 0) {
+    return <SetupNeededScreen missingVars={missingEnvVars} />;
+  }
+
+  const {
+    session,
+    user,
+    loading: authLoading,
+    passwordRecoveryMode,
+    signUp,
+    signIn,
+    signOut,
+    resetPasswordForEmail,
+    updatePassword,
+  } = useAuth();
+
   const [expenses, setExpenses] = useState<Expense[]>([]);
-  const [settings, setSettings] = useState<UserSettings>(loadSettings);
+  const [categories, setCategories] = useState<CategoryInfo[]>([]);
+  const [settings, setSettings] = useState<UserSettings>({
+    currency: '₹',
+    monthlyBudget: 0,
+    userName: 'User',
+    viewMode: 'all',
+  });
   const [budgets, setBudgets] = useState<Record<string, BudgetConfig>>({});
+  const [monthlySettings, setMonthlySettings] = useState<Record<string, { salary: number; savingsTarget: number }>>({});
+  
   const [selectedMonth, setSelectedMonth] = useState<string>(getCurrentMonthString());
   const [activeTab, setActiveTab] = useState<'expenses' | 'analytics' | 'budgets' | 'sheets'>('expenses');
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
@@ -46,57 +87,138 @@ export default function App() {
   // Modal State
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingExpense, setEditingExpense] = useState<Expense | null>(null);
+  const [isChangePasswordOpen, setIsChangePasswordOpen] = useState(false);
+  const [loadingData, setLoadingData] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  // Load from local-first storage on initial mount
+  const userId = session?.user?.id;
+
+  // Load user data from Supabase
+  const loadUserData = useCallback(async () => {
+    if (!userId) return;
+    setLoadingData(true);
+    setErrorMessage(null);
+    try {
+      const cats = await dbFetchCategories(userId);
+      setCategories(cats);
+
+      const catsMap = new Map<string, string>();
+      cats.forEach((c) => catsMap.set(c.id, c.name));
+
+      const exps = await dbFetchExpenses(userId, catsMap);
+      setExpenses(exps);
+
+      // Load monthly settings and budgets for current selected month
+      const mSettings = await dbFetchMonthlySettings(userId, selectedMonth);
+      setMonthlySettings((prev) => ({ ...prev, [selectedMonth]: mSettings }));
+
+      const catBudgets = await dbFetchCategoryBudgets(userId, selectedMonth);
+      const totalB = Object.values(catBudgets).reduce((a, b) => a + b, 0);
+      setBudgets((prev) => ({
+        ...prev,
+        [selectedMonth]: {
+          month: selectedMonth,
+          totalBudget: totalB,
+          categoryBudgets: catBudgets,
+        },
+      }));
+    } catch (err: any) {
+      console.error('Failed to load user data from Supabase:', err);
+      setErrorMessage(err.message || 'Failed to load data from Supabase.');
+    } finally {
+      setLoadingData(false);
+    }
+  }, [userId, selectedMonth]);
+
   useEffect(() => {
-    const loadedExp = loadExpenses();
-    setExpenses(loadedExp);
-    const loadedBud = loadBudgets();
-    setBudgets(loadedBud);
-  }, []);
+    if (userId) {
+      loadUserData();
+    }
+  }, [userId, selectedMonth, loadUserData]);
 
-  // Update storage whenever expenses change
-  const handleUpdateExpenses = (newExpenses: Expense[]) => {
-    setExpenses(newExpenses);
-    saveExpenses(newExpenses);
-  };
-
-  const handleSaveExpense = (
-    data: Omit<Expense, 'id' | 'createdAt'>,
+  // Expense Handlers
+  const handleSaveExpense = async (
+    data: Omit<Expense, 'id' | 'createdAt'> & { categoryId: string },
     existingId?: string
   ) => {
-    if (existingId) {
-      // Edit
-      const updated = expenses.map((e) =>
-        e.id === existingId ? { ...e, ...data } : e
-      );
-      handleUpdateExpenses(updated);
-    } else {
-      // New
-      const newEntry: Expense = {
-        ...data,
-        id: 'exp_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7),
-        createdAt: Date.now(),
-      };
-      handleUpdateExpenses([newEntry, ...expenses]);
+    if (!userId) return;
+    try {
+      const saved = await dbSaveExpense(userId, data, existingId);
+      // Refresh
+      await loadUserData();
+      setIsModalOpen(false);
+    } catch (err: any) {
+      alert(err.message || 'Failed to save expense.');
     }
   };
 
-  const handleDeleteExpense = (id: string) => {
-    const updated = expenses.filter((e) => e.id !== id);
-    handleUpdateExpenses(updated);
+  const handleDeleteExpense = async (id: string) => {
+    if (!userId) return;
+    if (!window.confirm('Are you sure you want to delete this expense?')) return;
+    try {
+      await dbDeleteExpense(userId, id);
+      await loadUserData();
+    } catch (err: any) {
+      alert(err.message || 'Failed to delete expense.');
+    }
   };
 
-  const handleSaveBudget = (month: string, config: BudgetConfig) => {
-    const updated = { ...budgets, [month]: config };
-    setBudgets(updated);
-    saveBudgets(updated);
+  // Category Handlers
+  const handleCreateCategory = async (name: string) => {
+    if (!userId) return;
+    try {
+      await dbCreateCategory(userId, name);
+      await loadUserData();
+    } catch (err: any) {
+      alert(err.message || 'Failed to create category.');
+    }
+  };
+
+  const handleRenameCategory = async (categoryId: string, newName: string) => {
+    if (!userId) return;
+    try {
+      await dbRenameCategory(userId, categoryId, newName);
+      await loadUserData();
+    } catch (err: any) {
+      alert(err.message || 'Failed to rename category.');
+    }
+  };
+
+  const handleDeleteCategory = async (categoryId: string) => {
+    if (!userId) return;
+    try {
+      await dbDeleteCategory(userId, categoryId);
+      await loadUserData();
+    } catch (err: any) {
+      alert(err.message || 'Cannot delete category (may have expenses linked).');
+    }
+  };
+
+  // Monthly Settings (Salary & Target)
+  const currentMonthSettings = monthlySettings[selectedMonth] || { salary: 0, savingsTarget: 0 };
+  const handleSaveMonthlySettings = async (salary: number, savingsTarget: number) => {
+    if (!userId) return;
+    try {
+      await dbSaveMonthlySettings(userId, selectedMonth, salary, savingsTarget);
+      setMonthlySettings((prev) => ({ ...prev, [selectedMonth]: { salary, savingsTarget } }));
+    } catch (err: any) {
+      alert(err.message || 'Failed to save monthly settings.');
+    }
+  };
+
+  // Budget Handlers
+  const handleSaveBudget = async (month: string, config: BudgetConfig) => {
+    if (!userId) return;
+    try {
+      await dbSaveCategoryBudgets(userId, month, config.categoryBudgets);
+      setBudgets((prev) => ({ ...prev, [month]: config }));
+    } catch (err: any) {
+      alert(err.message || 'Failed to save budgets.');
+    }
   };
 
   const handleCurrencyChange = (newCurrency: string) => {
-    const updated = { ...settings, currency: newCurrency };
-    setSettings(updated);
-    saveSettings(updated);
+    setSettings((prev) => ({ ...prev, currency: newCurrency }));
   };
 
   // Month navigation helpers
@@ -120,7 +242,26 @@ export default function App() {
     return date.toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
   };
 
-  // Metrics calculation
+  if (authLoading) {
+    return (
+      <div className="min-h-screen bg-slate-950 flex items-center justify-center text-slate-400">
+        <div className="flex flex-col items-center space-y-3">
+          <div className="w-8 h-8 rounded-full border-2 border-emerald-500 border-t-transparent animate-spin" />
+          <p className="text-sm">Loading SpendWise...</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (passwordRecoveryMode) {
+    return <ResetPasswordScreen onUpdatePassword={updatePassword} />;
+  }
+
+  if (!session) {
+    return <AuthScreen onSignIn={signIn} onSignUp={signUp} onResetPassword={resetPasswordForEmail} />;
+  }
+
+  // Calculations
   const todayStr = getTodayDateString();
   const currentMonthExpenses = expenses.filter((e) => e.date.startsWith(selectedMonth));
   const todayExpenses = expenses.filter((e) => e.date === todayStr);
@@ -130,18 +271,25 @@ export default function App() {
 
   const monthBudgetConfig = budgets[selectedMonth] || {
     month: selectedMonth,
-    totalBudget: settings.monthlyBudget || 0,
+    totalBudget: 0,
     categoryBudgets: {},
   };
-  const totalBudget = monthBudgetConfig.totalBudget;
-  const remainingBudget = totalBudget - totalSpentThisMonth;
-  const budgetUtilization = totalBudget > 0 ? (totalSpentThisMonth / totalBudget) * 100 : 0;
+  const totalBudgeted = Object.values(monthBudgetConfig.categoryBudgets).reduce((a, b) => a + b, 0);
+
+  const salary = currentMonthSettings.salary;
+  const savingsTarget = currentMonthSettings.savingsTarget;
+  const availableToSpend = salary - savingsTarget;
+  const notYetBudgeted = availableToSpend - totalBudgeted;
+  const salaryRemaining = salary - totalSpentThisMonth;
+  const leftToSpendMeetingTarget = salary - savingsTarget - totalSpentThisMonth;
+  const isShortfall = totalSpentThisMonth > salary;
+  const shortfallAmount = totalSpentThisMonth - salary;
 
   return (
     <div className="min-h-screen bg-slate-100/70 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex font-sans antialiased selection:bg-emerald-500 selection:text-white">
       <OfflineIndicator />
 
-      {/* Side Panel (Desktop Sticky Sidebar + Mobile Slide-In Drawer) */}
+      {/* Side Panel */}
       <Sidebar
         activeTab={activeTab}
         setActiveTab={setActiveTab}
@@ -153,25 +301,25 @@ export default function App() {
         }}
         expensesCount={currentMonthExpenses.length}
         currencySymbol={settings.currency}
-        totalBudget={totalBudget}
+        totalBudget={totalBudgeted}
         totalSpentThisMonth={totalSpentThisMonth}
         selectedMonth={formatMonthTitle(selectedMonth)}
         settings={settings}
         onCurrencyChange={handleCurrencyChange}
+        userEmail={user?.email}
+        onChangePasswordClick={() => setIsChangePasswordOpen(true)}
+        onSignOut={signOut}
       />
 
-      {/* Main Content Area */}
       <div className="flex-1 flex flex-col min-w-0 pb-24 md:pb-10">
-        {/* Top Navbar */}
         <header className="sticky top-0 z-30 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border-b border-slate-200/80 dark:border-slate-800">
           <div className="max-w-5xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between">
-            {/* Left: Mobile Menu Hamburger & Active Page Title */}
             <div className="flex items-center gap-3">
               <button
                 type="button"
                 onClick={() => setIsSidebarOpen(true)}
                 className="md:hidden p-2 rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition"
-                title="Open Side Panel Menu"
+                title="Open Menu"
               >
                 <Menu className="w-6 h-6" />
               </button>
@@ -189,7 +337,6 @@ export default function App() {
               </div>
             </div>
 
-            {/* Right: Quick Today summary and Quick Log button */}
             <div className="flex items-center gap-2.5">
               <div className="hidden sm:flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800/80 text-xs text-slate-600 dark:text-slate-300">
                 <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
@@ -213,8 +360,14 @@ export default function App() {
           </div>
         </header>
 
-        {/* Content Container */}
         <main className="max-w-5xl mx-auto w-full px-4 sm:px-6 pt-5 pb-8 space-y-6 flex-1">
+          {errorMessage && (
+            <div className="bg-red-500/10 border border-red-500/20 rounded-2xl p-4 text-red-400 text-sm flex items-center space-x-3">
+              <AlertTriangle className="w-5 h-5 shrink-0" />
+              <span>{errorMessage}</span>
+            </div>
+          )}
+
           {/* Month Selector Bar */}
           <div className="flex items-center justify-between bg-white dark:bg-slate-900 p-2.5 px-4 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm">
             <button
@@ -249,111 +402,62 @@ export default function App() {
             </button>
           </div>
 
-          {/* Top KPI Cards (Daily & Monthly Summary) */}
+          {/* Dashboard Summary Cards */}
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
-            {/* Total Spent This Month */}
             <div className="p-5 rounded-3xl bg-gradient-to-br from-emerald-600 to-teal-700 text-white shadow-lg shadow-emerald-600/20 relative overflow-hidden flex flex-col justify-between">
               <div>
                 <div className="flex items-center justify-between text-emerald-100 text-xs font-semibold uppercase tracking-wider">
-                  <span>Month Total</span>
+                  <span>Month Spent</span>
                   <TrendingDown className="w-4 h-4 text-emerald-200" />
                 </div>
                 <div className="mt-2 text-2xl sm:text-3xl font-black tracking-tight">
                   {settings.currency}{totalSpentThisMonth.toLocaleString()}
                 </div>
               </div>
-              <div className="mt-3 text-[11px] text-emerald-100 font-medium">
-                {currentMonthExpenses.length} transactions in {formatMonthTitle(selectedMonth).split(' ')[0]}
+              <div className="mt-3 text-[11px] text-emerald-100 font-medium flex justify-between">
+                <span>Salary: {settings.currency}{salary.toLocaleString()}</span>
+                <span>Target: {settings.currency}{savingsTarget.toLocaleString()}</span>
               </div>
             </div>
 
-            {/* Today's Expense (Daily Tracking) */}
             <div className="p-5 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col justify-between">
               <div>
                 <div className="flex items-center justify-between text-slate-400 text-xs font-semibold uppercase tracking-wider">
-                  <span>Today&apos;s Spending</span>
-                  <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-                </div>
-                <div className="mt-2 text-2xl sm:text-3xl font-black text-slate-900 dark:text-white">
-                  {settings.currency}{totalSpentToday.toLocaleString()}
-                </div>
-              </div>
-              <div className="mt-3 text-[11px] text-slate-400 font-medium flex items-center justify-between">
-                <span>{todayExpenses.length} logged today</span>
-                <button
-                  onClick={() => {
-                    setEditingExpense(null);
-                    setIsModalOpen(true);
-                  }}
-                  className="text-emerald-600 dark:text-emerald-400 font-bold hover:underline"
-                >
-                  + Log Today
-                </button>
-              </div>
-            </div>
-
-            {/* Budget Remaining */}
-            <div className="p-5 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col justify-between">
-              <div>
-                <div className="flex items-center justify-between text-slate-400 text-xs font-semibold uppercase tracking-wider">
-                  <span>Monthly Budget</span>
+                  <span>Salary Remaining</span>
                   <PiggyBank className="w-4 h-4 text-teal-500" />
                 </div>
-                <div
-                  className={`mt-2 text-2xl sm:text-3xl font-black ${
-                    totalBudget > 0
-                      ? remainingBudget >= 0
-                        ? 'text-slate-900 dark:text-white'
-                        : 'text-rose-600 dark:text-rose-400'
-                      : 'text-slate-400'
-                  }`}
-                >
-                  {totalBudget > 0 ? (
-                    <>
-                      {remainingBudget < 0 && '-'}{settings.currency}{Math.abs(remainingBudget).toLocaleString()}
-                    </>
-                  ) : (
-                    <span className="text-xl font-bold text-slate-400">Not Set</span>
-                  )}
+                <div className={`mt-2 text-2xl sm:text-3xl font-black ${salaryRemaining >= 0 ? 'text-slate-900 dark:text-white' : 'text-rose-600'}`}>
+                  {salaryRemaining < 0 && '-'}{settings.currency}{Math.abs(salaryRemaining).toLocaleString()}
                 </div>
               </div>
-              <div className="mt-3">
-                {totalBudget > 0 ? (
-                  <>
-                    <div className="flex justify-between text-[11px] text-slate-400 mb-1">
-                      <span>{budgetUtilization.toFixed(0)}% used</span>
-                      <span>Limit: {settings.currency}{totalBudget.toLocaleString()}</span>
-                    </div>
-                    <div className="w-full h-1.5 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
-                      <div
-                        className={`h-full rounded-full transition-all duration-300 ${
-                          budgetUtilization > 100
-                            ? 'bg-rose-500'
-                            : budgetUtilization > 80
-                            ? 'bg-amber-500'
-                            : 'bg-emerald-500'
-                        }`}
-                        style={{ width: `${Math.min(budgetUtilization, 100)}%` }}
-                      />
-                    </div>
-                  </>
-                ) : (
-                  <button
-                    onClick={() => setActiveTab('budgets')}
-                    className="text-[11px] font-bold text-emerald-600 dark:text-emerald-400 hover:underline flex items-center gap-1"
-                  >
-                    <Target className="w-3.5 h-3.5" />
-                    <span>Configure Monthly Target</span>
-                  </button>
-                )}
+              <div className="mt-3 text-[11px] text-slate-400 font-medium">
+                {isShortfall ? <span className="text-rose-500 font-bold">Shortfall: {settings.currency}{shortfallAmount.toLocaleString()}</span> : `Left to meet target: ${settings.currency}${leftToSpendMeetingTarget.toLocaleString()}`}
+              </div>
+            </div>
+
+            <div className="p-5 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col justify-between">
+              <div>
+                <div className="flex items-center justify-between text-slate-400 text-xs font-semibold uppercase tracking-wider">
+                  <span>Not Yet Budgeted</span>
+                  <Target className="w-4 h-4 text-indigo-500" />
+                </div>
+                <div className={`mt-2 text-2xl sm:text-3xl font-black ${notYetBudgeted >= 0 ? 'text-slate-900 dark:text-white' : 'text-amber-500'}`}>
+                  {settings.currency}{notYetBudgeted.toLocaleString()}
+                </div>
+              </div>
+              <div className="mt-3 text-[11px] text-slate-400 font-medium flex justify-between">
+                <span>Total Budgeted: {settings.currency}{totalBudgeted.toLocaleString()}</span>
+                <button onClick={() => setActiveTab('budgets')} className="text-emerald-600 font-bold hover:underline">
+                  Configure
+                </button>
               </div>
             </div>
           </div>
 
-          {/* Active View Content (Seamlessly Switched via Side Panel Navigation) */}
           {activeTab === 'expenses' && (
             <ExpenseList
-              expenses={expenses}
+              expenses={currentMonthExpenses}
+              categories={categories}
               currentMonth={selectedMonth}
               currencySymbol={settings.currency}
               onEditExpense={(item) => {
@@ -373,6 +477,10 @@ export default function App() {
               expenses={expenses}
               currentMonth={selectedMonth}
               currencySymbol={settings.currency}
+              categories={categories}
+              salary={salary}
+              savingsTarget={savingsTarget}
+              budgets={budgets}
             />
           )}
 
@@ -383,6 +491,13 @@ export default function App() {
               expenses={expenses}
               budgets={budgets}
               onSaveBudget={handleSaveBudget}
+              salary={salary}
+              savingsTarget={savingsTarget}
+              onSaveMonthlySettings={handleSaveMonthlySettings}
+              categories={categories}
+              onCreateCategory={handleCreateCategory}
+              onRenameCategory={handleRenameCategory}
+              onDeleteCategory={handleDeleteCategory}
             />
           )}
 
@@ -392,13 +507,12 @@ export default function App() {
               settings={settings}
               budgets={budgets}
               currencySymbol={settings.currency}
-              onRestoreExpenses={handleUpdateExpenses}
-              onClearAll={() => handleUpdateExpenses([])}
+              userId={userId || ''}
+              onRefreshData={loadUserData}
             />
           )}
         </main>
 
-        {/* Floating Action Button (Mobile Thumb Reach) */}
         <button
           onClick={() => {
             setEditingExpense(null);
@@ -410,7 +524,6 @@ export default function App() {
           <Plus className="w-7 h-7" />
         </button>
 
-        {/* Mobile Bottom Navigation Bar (Ultra Easy On Phone Displays) */}
         <nav className="md:hidden fixed bottom-0 left-0 right-0 z-30 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 px-3 py-2 flex items-center justify-around">
           <button
             onClick={() => setActiveTab('expenses')}
@@ -462,7 +575,6 @@ export default function App() {
         </nav>
       </div>
 
-      {/* Expense Modal (Add / Edit) */}
       <ExpenseModal
         isOpen={isModalOpen}
         onClose={() => setIsModalOpen(false)}
@@ -470,6 +582,13 @@ export default function App() {
         onDelete={handleDeleteExpense}
         initialExpense={editingExpense}
         currencySymbol={settings.currency}
+        categories={categories}
+        onCreateCategory={handleCreateCategory}
+      />
+
+      <ChangePasswordModal
+        isOpen={isChangePasswordOpen}
+        onClose={() => setIsChangePasswordOpen(false)}
       />
     </div>
   );

@@ -5,7 +5,9 @@ import {
   downloadJSONBackup,
   generateGoogleSheetsClipboardText,
   getTodayDateString,
+  loadCustomCategories,
 } from '../services/storage';
+import { dbSaveExpense, dbCreateCategory } from '../services/supabaseData';
 import {
   FileSpreadsheet,
   Copy,
@@ -14,10 +16,9 @@ import {
   Check,
   ShieldCheck,
   Database,
-  HelpCircle,
   Sparkles,
-  Trash2,
-  RefreshCw,
+  HardDrive,
+  AlertCircle,
 } from 'lucide-react';
 
 interface SheetsAndBackupViewProps {
@@ -25,8 +26,8 @@ interface SheetsAndBackupViewProps {
   settings: UserSettings;
   budgets: Record<string, BudgetConfig>;
   currencySymbol: string;
-  onRestoreExpenses: (newExpenses: Expense[]) => void;
-  onClearAll: () => void;
+  userId: string;
+  onRefreshData: () => void;
 }
 
 export const SheetsAndBackupView: React.FC<SheetsAndBackupViewProps> = ({
@@ -34,12 +35,14 @@ export const SheetsAndBackupView: React.FC<SheetsAndBackupViewProps> = ({
   settings,
   budgets,
   currencySymbol,
-  onRestoreExpenses,
-  onClearAll,
+  userId,
+  onRefreshData,
 }) => {
   const [copied, setCopied] = useState(false);
   const [importStatus, setImportStatus] = useState<string | null>(null);
-  const [showClearConfirm, setShowClearConfirm] = useState(false);
+  const [previewData, setPreviewData] = useState<any[] | null>(null);
+  const [previewSource, setPreviewSource] = useState<'json' | 'local' | null>(null);
+  const [importing, setImporting] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const handleCopyForGoogleSheets = async () => {
@@ -49,7 +52,6 @@ export const SheetsAndBackupView: React.FC<SheetsAndBackupViewProps> = ({
       setCopied(true);
       setTimeout(() => setCopied(false), 2500);
     } catch {
-      // Fallback
       setCopied(false);
     }
   };
@@ -59,9 +61,10 @@ export const SheetsAndBackupView: React.FC<SheetsAndBackupViewProps> = ({
   };
 
   const handleDownloadBackup = () => {
-    downloadJSONBackup(expenses, settings, budgets);
+    downloadJSONBackup(expenses, settings, budgets, loadCustomCategories());
   };
 
+  // Preview JSON File
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -71,27 +74,101 @@ export const SheetsAndBackupView: React.FC<SheetsAndBackupViewProps> = ({
       try {
         const content = event.target?.result as string;
         const parsed = JSON.parse(content);
-        if (Array.isArray(parsed.expenses)) {
-          onRestoreExpenses(parsed.expenses);
-          setImportStatus(`Successfully restored ${parsed.expenses.length} expenses!`);
-        } else if (Array.isArray(parsed)) {
-          onRestoreExpenses(parsed);
-          setImportStatus(`Successfully restored ${parsed.length} expenses!`);
-        } else {
-          setImportStatus('Invalid backup file format');
-        }
+        const expList = Array.isArray(parsed.expenses) ? parsed.expenses : Array.isArray(parsed) ? parsed : [];
+        setPreviewData(expList);
+        setPreviewSource('json');
+        setImportStatus(`Previewing ${expList.length} records from backup file.`);
       } catch {
-        setImportStatus('Failed to parse JSON file');
+        setImportStatus('Failed to parse JSON file.');
       }
-      setTimeout(() => setImportStatus(null), 4000);
     };
     reader.readAsText(file);
     if (fileInputRef.current) fileInputRef.current.value = '';
   };
 
+  // Preview LocalStorage
+  const handlePreviewLocalStorage = () => {
+    try {
+      const raw = localStorage.getItem('spendwise_expenses_v2');
+      if (!raw) {
+        setImportStatus('No existing localStorage expenses found.');
+        return;
+      }
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed) || parsed.length === 0) {
+        setImportStatus('LocalStorage is empty.');
+        return;
+      }
+      setPreviewData(parsed);
+      setPreviewSource('local');
+      setImportStatus(`Previewing ${parsed.length} records from localStorage.`);
+    } catch (err: any) {
+      setImportStatus('Failed to read localStorage: ' + err.message);
+    }
+  };
+
+  // Confirm Import into Supabase (No overwrite, duplicate prevention, rupees to paise once)
+  const handleConfirmImport = async () => {
+    if (!previewData || previewData.length === 0) return;
+    setImporting(true);
+    try {
+      let importedCount = 0;
+      let duplicateCount = 0;
+
+      // Existing expense titles + dates for duplicate detection
+      const existingSignatures = new Set(expenses.map((e) => `${e.date}_${e.title}_${e.amount}`));
+
+      for (const exp of previewData) {
+        if (exp && exp.title && typeof exp.amount === 'number' && exp.date) {
+          const sig = `${exp.date}_${exp.title}_${exp.amount}`;
+          if (existingSignatures.has(sig)) {
+            duplicateCount++;
+            continue;
+          }
+
+          // Ensure category exists or create it
+          let categoryId = exp.categoryId || '';
+          if (!categoryId && exp.category) {
+            try {
+              const newCat = await dbCreateCategory(userId, exp.category);
+              categoryId = newCat.id;
+            } catch {
+              // fallback to general or first available
+            }
+          }
+
+          await dbSaveExpense(userId, {
+            title: exp.title,
+            amount: exp.amount, // amount in rupees; dbSaveExpense multiplies by 100 once for paise
+            category: exp.category || 'General',
+            categoryId: categoryId || expenses[0]?.categoryId || '',
+            date: exp.date,
+            paymentMethod: exp.paymentMethod || 'upi',
+            notes: exp.notes,
+          });
+          existingSignatures.add(sig);
+          importedCount++;
+        }
+      }
+
+      setImportStatus(
+        `Import complete! Imported: ${importedCount}, Skipped duplicates: ${duplicateCount}, Total in preview: ${previewData.length}. LocalStorage was NOT modified.`
+      );
+      setPreviewData(null);
+      setPreviewSource(null);
+      onRefreshData();
+    } catch (err: any) {
+      setImportStatus('Import failed: ' + (err.message || ''));
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const previewTotalAmount = previewData ? previewData.reduce((s, e) => s + (e.amount || 0), 0) : 0;
+
   return (
     <div className="space-y-6">
-      {/* Educational Banner answering the user's core question */}
+      {/* Cloud Database Banner */}
       <div className="p-6 rounded-3xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-slate-800 dark:text-slate-200">
         <div className="flex items-start gap-3.5">
           <div className="w-10 h-10 rounded-2xl bg-emerald-600 text-white flex items-center justify-center flex-shrink-0 shadow-md">
@@ -99,15 +176,10 @@ export const SheetsAndBackupView: React.FC<SheetsAndBackupViewProps> = ({
           </div>
           <div className="space-y-1">
             <h3 className="text-base font-bold text-emerald-950 dark:text-emerald-200 flex items-center gap-2">
-              How Your Database Works — 100% Free Forever
-              <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-200/80 dark:bg-emerald-800 text-emerald-900 dark:text-emerald-100 font-extrabold uppercase">
-                Zero Cloud Bills
-              </span>
+              Supabase Cloud Database & Secure Migration
             </h3>
             <p className="text-xs text-emerald-800 dark:text-emerald-300 leading-relaxed">
-              Instead of paying for expensive cloud servers or databases that shut down after temporary credits expire,
-              <strong> SpendWise stores all your daily and monthly expenses directly in your phone&apos;s built-in local database (IndexedDB / LocalStorage)</strong>.
-              It works <strong>100% offline</strong> with <strong>0ms instant speed</strong> and complete privacy.
+              Import existing local data or JSON backups into your Supabase account. LocalStorage is kept strictly read-only and is never modified or deleted.
             </p>
           </div>
         </div>
@@ -125,34 +197,12 @@ export const SheetsAndBackupView: React.FC<SheetsAndBackupViewProps> = ({
                 Google Sheets & Excel Integration
               </h3>
               <p className="text-xs text-slate-400">
-                Sync and export your transactions to Google Sheets with zero API setup
+                Formula-injection protected exports for Google Sheets
               </p>
             </div>
           </div>
         </div>
 
-        <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/50 border border-slate-100 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-300 space-y-2">
-          <div className="font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
-            <Sparkles className="w-3.5 h-3.5 text-amber-500" />
-            How to use with Google Sheets:
-          </div>
-          <ol className="list-decimal list-inside space-y-1 text-slate-500 dark:text-slate-400 text-xs">
-            <li>
-              Click <strong className="text-slate-700 dark:text-slate-200">&quot;Copy for Google Sheets&quot;</strong> below.
-            </li>
-            <li>
-              Open a new spreadsheet on <strong className="text-emerald-600">sheets.google.com</strong>.
-            </li>
-            <li>
-              Click cell <strong>A1</strong> and press <strong>Paste (Ctrl+V / Cmd+V)</strong>. All columns (Date, Title, Category, Amount, Payment Method, Notes) paste cleanly into separate spreadsheet columns!
-            </li>
-            <li>
-              Alternatively, download the formatted <strong>.CSV file</strong> and upload it directly to Google Drive or Sheets.
-            </li>
-          </ol>
-        </div>
-
-        {/* Action Buttons */}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
           <button
             onClick={handleCopyForGoogleSheets}
@@ -170,51 +220,9 @@ export const SheetsAndBackupView: React.FC<SheetsAndBackupViewProps> = ({
             <span>Download .CSV Spreadsheet</span>
           </button>
         </div>
-
-        {/* Live Preview Table */}
-        <div className="pt-2">
-          <div className="text-xs font-semibold text-slate-500 dark:text-slate-400 mb-2 flex items-center justify-between">
-            <span>Spreadsheet Preview ({expenses.length} records)</span>
-            <span className="text-[10px] text-slate-400">
-              {expenses.length > 0 ? 'Ready to export' : 'Empty database'}
-            </span>
-          </div>
-          <div className="overflow-x-auto max-h-48 border border-slate-200 dark:border-slate-800 rounded-2xl">
-            {expenses.length === 0 ? (
-              <div className="py-8 text-center text-xs text-slate-400">
-                No transactions logged yet. Your Google Sheets formatted table preview will appear here.
-              </div>
-            ) : (
-              <table className="w-full text-left text-xs">
-                <thead className="bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-semibold sticky top-0">
-                  <tr>
-                    <th className="py-2 px-3">Date</th>
-                    <th className="py-2 px-3">Title</th>
-                    <th className="py-2 px-3">Category</th>
-                    <th className="py-2 px-3 text-right">Amount</th>
-                    <th className="py-2 px-3">Payment</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-slate-600 dark:text-slate-400">
-                  {expenses.slice(0, 5).map((e) => (
-                    <tr key={e.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/50">
-                      <td className="py-2 px-3 font-mono text-[11px]">{e.date}</td>
-                      <td className="py-2 px-3 font-medium text-slate-800 dark:text-slate-200">{e.title}</td>
-                      <td className="py-2 px-3 capitalize">{e.category}</td>
-                      <td className="py-2 px-3 text-right font-bold text-slate-900 dark:text-white">
-                        {currencySymbol}{e.amount.toFixed(2)}
-                      </td>
-                      <td className="py-2 px-3 uppercase text-[10px]">{e.paymentMethod}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
-          </div>
-        </div>
       </div>
 
-      {/* Complete Backup & Restore (JSON) */}
+      {/* Migration & Import Wizard Card */}
       <div className="p-6 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm space-y-4">
         <div className="flex items-center gap-3">
           <div className="w-10 h-10 rounded-2xl bg-blue-500/10 text-blue-600 dark:text-blue-400 flex items-center justify-center font-bold">
@@ -222,34 +230,21 @@ export const SheetsAndBackupView: React.FC<SheetsAndBackupViewProps> = ({
           </div>
           <div>
             <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-              Full Phone Data Backup & Restore
+              One-Time Data Import into Supabase
             </h3>
             <p className="text-xs text-slate-400">
-              Download your complete database file to switch phones or save a snapshot
+              Preview and import records from JSON backup or existing browser localStorage without duplicates
             </p>
           </div>
         </div>
 
         {importStatus && (
-          <div className="p-3 text-xs font-semibold rounded-xl bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
+          <div className="p-3 text-xs font-semibold rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700">
             {importStatus}
           </div>
         )}
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <button
-            onClick={handleDownloadBackup}
-            disabled={expenses.length === 0}
-            className={`flex items-center justify-center gap-2 py-3 px-4 rounded-2xl font-semibold text-xs transition ${
-              expenses.length === 0
-                ? 'bg-slate-100 dark:bg-slate-800 text-slate-400 cursor-not-allowed'
-                : 'bg-slate-900 dark:bg-slate-800 hover:bg-slate-800 dark:hover:bg-slate-700 text-white'
-            }`}
-          >
-            <Download className="w-4 h-4 text-emerald-400" />
-            <span>Download Complete Backup (.json)</span>
-          </button>
-
           <div>
             <input
               type="file"
@@ -263,74 +258,78 @@ export const SheetsAndBackupView: React.FC<SheetsAndBackupViewProps> = ({
               className="w-full flex items-center justify-center gap-2 py-3 px-4 rounded-2xl border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-200 font-semibold text-xs transition"
             >
               <Upload className="w-4 h-4 text-blue-500" />
-              <span>Restore from Backup File</span>
+              <span>Upload JSON Backup for Preview</span>
             </button>
           </div>
-        </div>
-      </div>
 
-      {/* Database Reset Controls */}
-      <div className="p-6 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm space-y-3">
-        <h4 className="text-xs font-bold uppercase tracking-wider text-slate-400">
-          Data Management
-        </h4>
-        <div className="flex flex-wrap gap-3">
           <button
-            type="button"
-            onClick={() => setShowClearConfirm(true)}
-            disabled={expenses.length === 0}
-            className={`flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-xl border transition ${
-              expenses.length === 0
-                ? 'opacity-50 cursor-not-allowed border-slate-200 dark:border-slate-800 text-slate-400'
-                : 'text-rose-600 bg-rose-50 dark:bg-rose-950/30 hover:bg-rose-100 dark:hover:bg-rose-900/40 border-rose-200 dark:border-rose-900/50 active:scale-95'
-            }`}
+            onClick={handlePreviewLocalStorage}
+            className="flex items-center justify-center gap-2 py-3 px-4 rounded-2xl border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-200 font-semibold text-xs transition"
           >
-            <Trash2 className="w-3.5 h-3.5" />
-            <span>Clear All Data</span>
+            <HardDrive className="w-4 h-4 text-emerald-500" />
+            <span>Read Existing LocalStorage for Preview</span>
           </button>
         </div>
-      </div>
 
-      {/* Clear All Confirmation Modal */}
-      {showClearConfirm && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 animate-fade-in">
-          <div className="w-full max-w-sm rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 shadow-2xl space-y-4">
-            <div className="flex items-center gap-3">
-              <div className="w-11 h-11 rounded-2xl bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400 flex items-center justify-center flex-shrink-0">
-                <Trash2 className="w-5 h-5" />
-              </div>
-              <div>
-                <h3 className="text-base font-bold text-slate-900 dark:text-white">Clear All Expenses?</h3>
-                <p className="text-xs text-slate-500 dark:text-slate-400">All {expenses.length} records will be deleted</p>
-              </div>
+        {/* Import Preview Modal / Card */}
+        {previewData && (
+          <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 space-y-3 animate-fade-in">
+            <div className="flex items-center justify-between text-xs font-bold">
+              <span className="text-slate-900 dark:text-white">
+                Import Preview ({previewSource === 'json' ? 'JSON File' : 'LocalStorage'})
+              </span>
+              <span className="text-emerald-600 dark:text-emerald-400">
+                Count: {previewData.length} records | Total: {currencySymbol}{previewTotalAmount.toLocaleString()}
+              </span>
             </div>
 
-            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-              This will erase all expenses saved on this device. You can download a backup first if you want to keep your data.
-            </p>
+            <div className="max-h-40 overflow-y-auto border border-slate-200 dark:border-slate-700 rounded-xl bg-white dark:bg-slate-900 p-2 text-xs space-y-1">
+              {previewData.slice(0, 10).map((item, idx) => (
+                <div key={idx} className="flex justify-between py-1 px-2 hover:bg-slate-50 dark:hover:bg-slate-800 rounded">
+                  <span className="font-medium text-slate-800 dark:text-slate-200 truncate">{item.title}</span>
+                  <span className="font-mono font-bold text-slate-900 dark:text-white">{currencySymbol}{item.amount}</span>
+                </div>
+              ))}
+              {previewData.length > 10 && (
+                <div className="text-center text-[10px] text-slate-400 py-1">
+                  ...and {previewData.length - 10} more records
+                </div>
+              )}
+            </div>
 
-            <div className="flex gap-2.5 pt-1">
+            <div className="flex justify-end gap-2 pt-1">
               <button
-                type="button"
-                onClick={() => setShowClearConfirm(false)}
-                className="flex-1 py-2.5 px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition"
+                onClick={() => {
+                  setPreviewData(null);
+                  setPreviewSource(null);
+                  setImportStatus(null);
+                }}
+                className="px-3 py-2 text-xs font-semibold rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700"
               >
                 Cancel
               </button>
               <button
-                type="button"
-                onClick={() => {
-                  onClearAll();
-                  setShowClearConfirm(false);
-                }}
-                className="flex-1 py-2.5 px-3 rounded-xl bg-rose-600 hover:bg-rose-700 active:scale-95 text-white text-xs font-bold transition shadow-sm"
+                onClick={handleConfirmImport}
+                disabled={importing}
+                className="px-4 py-2 text-xs font-bold rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white shadow-sm disabled:opacity-50 flex items-center gap-1.5"
               >
-                Yes, Clear All
+                {importing ? 'Importing...' : 'Confirm & Import into Supabase'}
               </button>
             </div>
           </div>
+        )}
+
+        <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex justify-between">
+          <button
+            onClick={handleDownloadBackup}
+            disabled={expenses.length === 0}
+            className="flex items-center gap-1.5 text-xs font-semibold text-emerald-600 dark:text-emerald-400 hover:underline"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>Download JSON Backup Snapshot</span>
+          </button>
         </div>
-      )}
+      </div>
     </div>
   );
 };

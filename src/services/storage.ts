@@ -1,8 +1,10 @@
-import { Expense, BudgetConfig, UserSettings } from '../types/expense';
+import { Expense, BudgetConfig, UserSettings, CategoryInfo } from '../types/expense';
+import { CATEGORIES } from '../constants/categories';
 
 const EXPENSES_STORAGE_KEY = 'spendwise_expenses_v2';
 const SETTINGS_STORAGE_KEY = 'spendwise_settings_v1';
 const BUDGETS_STORAGE_KEY = 'spendwise_budgets_v1';
+const CATEGORIES_STORAGE_KEY = 'spendwise_categories_v1';
 
 export function getTodayDateString(): string {
   const now = new Date();
@@ -28,16 +30,10 @@ const DEFAULT_SETTINGS: UserSettings = {
 
 export function loadExpenses(): Expense[] {
   try {
-    // Clear out old v1 dummy data if present
-    localStorage.removeItem('spendwise_expenses_v1');
-
     const raw = localStorage.getItem(EXPENSES_STORAGE_KEY);
-    if (!raw) {
-      return [];
-    }
+    if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    // Filter out any demo data items to ensure a 100% clean app
     return parsed.filter((item: Expense) => item && item.id && !item.id.startsWith('demo-'));
   } catch (err) {
     console.error('Failed to load expenses from localStorage:', err);
@@ -90,18 +86,46 @@ export function saveBudgets(budgets: Record<string, BudgetConfig>): void {
   }
 }
 
+export function loadCustomCategories(): CategoryInfo[] {
+  try {
+    const raw = localStorage.getItem(CATEGORIES_STORAGE_KEY);
+    if (!raw) return CATEGORIES;
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) && parsed.length > 0 ? parsed : CATEGORIES;
+  } catch {
+    return CATEGORIES;
+  }
+}
+
+export function saveCustomCategories(categories: CategoryInfo[]): void {
+  try {
+    localStorage.setItem(CATEGORIES_STORAGE_KEY, JSON.stringify(categories));
+  } catch (err) {
+    console.error('Failed to save categories:', err);
+  }
+}
+
 /**
- * Generates CSV string optimized for Google Sheets and Excel
+ * Helper to prevent CSV formula injection (=, +, -, @)
+ */
+function escapeCSVCell(val: string): string {
+  const str = val || '';
+  const sanitized = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+  return `"${sanitized.replace(/"/g, '""')}"`;
+}
+
+/**
+ * Generates CSV string optimized for Google Sheets and Excel with formula injection protection
  */
 export function generateCSV(expenses: Expense[], currencySymbol: string): string {
   const headers = ['Date', 'Title', 'Category', `Amount (${currencySymbol})`, 'Payment Method', 'Notes', 'Created Timestamp'];
   const rows = expenses.map(e => [
     e.date,
-    `"${(e.title || '').replace(/"/g, '""')}"`,
-    `"${(e.category || '').replace(/"/g, '""')}"`,
+    escapeCSVCell(e.title),
+    escapeCSVCell(e.category),
     e.amount.toFixed(2),
-    `"${(e.paymentMethod || '').replace(/"/g, '""')}"`,
-    `"${(e.notes || '').replace(/"/g, '""')}"`,
+    escapeCSVCell(e.paymentMethod),
+    escapeCSVCell(e.notes || ''),
     new Date(e.createdAt).toISOString(),
   ]);
 
@@ -142,15 +166,16 @@ export function downloadCSVFile(expenses: Expense[], currencySymbol: string, fil
 }
 
 /**
- * Exports full backup as JSON
+ * Exports full backup as JSON (includes expenses, settings, budgets, and categories from loadCustomCategories())
  */
-export function downloadJSONBackup(expenses: Expense[], settings: UserSettings, budgets: Record<string, BudgetConfig>) {
+export function downloadJSONBackup(expenses: Expense[], settings: UserSettings, budgets: Record<string, BudgetConfig>, categories: CategoryInfo[] = loadCustomCategories()) {
   const data = {
     app: 'SpendWise',
     version: '2.0',
     exportDate: new Date().toISOString(),
     settings,
     budgets,
+    categories,
     expenses,
   };
   const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
